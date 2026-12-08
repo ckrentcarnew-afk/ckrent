@@ -298,10 +298,14 @@
             type="button"
             id="sidebar-clear-data-btn"
             onclick="promptClearAllData()"
-            class="w-full flex items-center gap-2.5 px-3 py-2 text-sm font-medium rounded-xl text-slate-300 hover:text-rose-300 hover:bg-rose-500/15 transition-colors whitespace-nowrap"
+            title="Admin Only · Protected by multi-step verification"
+            class="w-full flex items-center justify-between gap-2 px-3 py-2 text-sm font-medium rounded-xl text-slate-300 hover:text-rose-300 hover:bg-rose-500/15 transition-colors whitespace-nowrap"
           >
-            <i data-lucide="trash-2" class="w-4 h-4"></i>
-            <span>Clear All Data</span>
+            <span class="flex items-center gap-2.5">
+              <i data-lucide="trash-2" class="w-4 h-4"></i>
+              <span>Clear All Data</span>
+            </span>
+            <i data-lucide="lock" class="w-3.5 h-3.5 text-amber-300/80 shrink-0"></i>
           </button>
 
           <button
@@ -973,6 +977,25 @@
           (b) => (b.id ? `id:${String(b.id).trim()}` : b.bookingCode ? `code:${String(b.bookingCode).trim().toUpperCase()}` : '')
         );
         const bookings = rawBookings.map((b) => {
+          const stLower = String(b.status || '').trim().toLowerCase();
+          const dhLower = String(b.depositHandling || '').trim().toLowerCase();
+          const normalizedDepositHandling = dhLower
+            ? dhLower.includes('separate')
+              ? 'separate'
+              : 'deduct'
+            : '';
+          const isBookingSettled =
+            stLower === 'completed' ||
+            stLower === 'settled' ||
+            stLower === 'returned' ||
+            stLower === 'collect separately' ||
+            stLower === 'collected separately' ||
+            Boolean(b.actualReturnDate) ||
+            Boolean(normalizedDepositHandling);
+          const hasExplicitFinalBill =
+            b.finalTotalBill !== undefined &&
+            b.finalTotalBill !== null &&
+            String(b.finalTotalBill).trim() !== '';
           const normalized = {
             ...b,
             extraDays: Math.max(0, Math.floor(Number(b.extraDays) || 0)),
@@ -980,10 +1003,19 @@
             damageItems: normalizeRtdbList(b.damageItems),
             damageCharge: Math.max(0, Number(b.damageCharge) || 0),
             damageRemarks: b.damageRemarks || '',
-            actualReturnDate: b.actualReturnDate || (b.status === 'Completed' ? b.returnDate : ''),
-            actualReturnTime: b.actualReturnTime || (b.status === 'Completed' ? b.returnTime || '18:00' : ''),
-            finalTotalBill: Number(b.finalTotalBill ?? b.totalAmount) || 0,
+            actualReturnDate: b.actualReturnDate || (isBookingSettled ? b.returnDate : ''),
+            actualReturnTime: b.actualReturnTime || (isBookingSettled ? b.returnTime || '18:00' : ''),
           };
+          if (normalizedDepositHandling) {
+            normalized.depositHandling = normalizedDepositHandling;
+          }
+          if (hasExplicitFinalBill) {
+            normalized.finalTotalBill = Math.max(0, Number(b.finalTotalBill) || 0);
+          } else if (isBookingSettled) {
+            normalized.finalTotalBill = Math.max(0, Number(b.totalAmount) || 0);
+          } else {
+            delete normalized.finalTotalBill;
+          }
           if (normalized.status === 'Completed' && normalized.returnDate && normalized.actualReturnDate) {
             const expectedExtra = calculateOverdueExtraDays(
               normalized,
@@ -1024,7 +1056,18 @@
               : r.bookingCode
               ? `code:${String(r.bookingCode).trim().toUpperCase()}`
               : ''
-        );
+        ).map((r) => {
+          const rDhLower = String(r.depositHandling || '').trim().toLowerCase();
+          return {
+            ...r,
+            extraDays: Math.max(0, Math.floor(Number(r.extraDays) || 0)),
+            extraDayCharge: Math.max(0, Number(r.extraDayCharge) || 0),
+            extraKmCharge: Math.max(0, Number(r.extraKmCharge) || 0),
+            damageItems: normalizeRtdbList(r.damageItems),
+            damageCharge: Math.max(0, Number(r.damageCharge ?? r.otherCharges ?? r.extraCharges) || 0),
+            ...(rDhLower ? { depositHandling: rDhLower.includes('separate') ? 'separate' : 'deduct' } : {}),
+          };
+        });
         const maintenance = mergeNormalizedRecordLists(
           [parsed.maintenance, parsed.serviceRecords, parsed.services, parsed.maintenanceRecords],
           (m) => (m.id ? `id:${String(m.id).trim()}` : '')
@@ -5145,7 +5188,7 @@
           return keys.some((k) => seenTripKeys.has(k));
         };
 
-        // 1) Collect settled records from state.returns (enriched with linked booking when present)
+        // 1) Collect settled records from state.returns (enriched with linked booking when present, never filtering out Collect Separately)
         const allReturns = Array.isArray(state.returns) ? state.returns : [];
         allReturns.forEach((r) => {
           if (!r || typeof r !== 'object') return;
@@ -5156,23 +5199,41 @@
             (r.bookingCode && bookingsByCode.get(String(r.bookingCode).trim().toUpperCase())) ||
             (r.id && bookingsById.get(String(r.id).trim())) ||
             null;
-          const merged = linkedBooking ? { ...linkedBooking, ...r } : r;
+          const cleanReturnPatch = {};
+          Object.keys(r).forEach((k) => {
+            if (r[k] !== undefined && r[k] !== null && r[k] !== '') {
+              cleanReturnPatch[k] = r[k];
+            }
+          });
+          const merged = linkedBooking ? { ...linkedBooking, ...cleanReturnPatch } : r;
           if (isAlreadySeenTrip(merged)) return;
           registerTripKeys(merged);
           settledTrips.push(merged);
         });
 
-        // 2) Collect completed / settled rentals from state.bookings (excluding those already added via state.returns)
+        // 2) Collect completed / settled rentals from state.bookings (including both Deduct and Collect Separately modes)
         allBookings.forEach((b) => {
           if (!b || typeof b !== 'object') return;
           if (isAlreadySeenTrip(b)) return;
           const st = String(b.status || '').trim().toLowerCase();
-          const hasSettlementSnapshot =
-            (b.finalTotalBill !== undefined && b.finalTotalBill !== null && String(b.finalTotalBill).trim() !== '') ||
+          if (st === 'cancelled' || st === 'deleted' || st === 'void' || st === 'pending' || st === 'confirmed') {
+            return;
+          }
+          const dh = String(b.depositHandling || '').trim().toLowerCase();
+          const hasDepositHandling = dh === 'deduct' || dh === 'separate' || dh.includes('collect') || dh.includes('separate');
+          const hasReturnEvidence =
             (b.endingMileage !== undefined && b.endingMileage !== null && String(b.endingMileage).trim() !== '') ||
-            Boolean(b.actualReturnDate);
+            Boolean(b.actualReturnDate) ||
+            Boolean(b.settledAt) ||
+            Boolean(b.returnedAt) ||
+            hasDepositHandling;
           const isSettled =
-            st === 'completed' || st === 'settled' || st === 'returned' || (st === 'active' && hasSettlementSnapshot);
+            st === 'completed' ||
+            st === 'settled' ||
+            st === 'returned' ||
+            st === 'collect separately' ||
+            st === 'collected separately' ||
+            ((st === 'active' || !st) && hasReturnEvidence);
           if (!isSettled) return;
           registerTripKeys(b);
           settledTrips.push(b);
@@ -5207,12 +5268,21 @@
             String(trip.baseRentalCharge).trim() !== ''
               ? Number(trip.baseRentalCharge)
               : NaN;
+          const hasBaseField =
+            Number.isFinite(rawBase) ||
+            (trip.dailyRate !== undefined &&
+              trip.dailyRate !== null &&
+              String(trip.dailyRate).trim() !== '' &&
+              Number(trip.dailyRate) > 0);
           const baseRental = Number.isFinite(rawBase) ? Math.max(0, rawBase) : Math.max(0, days * effectiveDaily);
           const extraDayCharge = Math.max(0, Number(trip.extraDayCharge) || 0);
           const extraKmCharge = Math.max(0, Number(trip.extraKmCharge) || 0);
           const damageCharge = Math.max(0, Number(trip.damageCharge ?? trip.otherCharges ?? trip.extraCharges) || 0);
+          // Earned rental income is strictly Base Rental + Extra Days + Extra KM + Damage/Other Charges (Security Deposit is NEVER included)
           const componentSum = baseRental + extraDayCharge + extraKmCharge + damageCharge;
+          const hasAnyChargeComponent = hasBaseField || extraDayCharge > 0 || extraKmCharge > 0 || damageCharge > 0;
 
+          const depositAmt = Math.max(0, Number(trip.depositAmount ?? trip.securityDeposit) || 0);
           const explicitCandidates = [
             trip.finalTotalBill,
             trip.grandTotal,
@@ -5231,10 +5301,15 @@
               }
             }
           }
-          const gross =
-            explicitGross !== null && (explicitGross > 0 || componentSum === 0)
-              ? explicitGross
-              : componentSum;
+          let gross = 0;
+          if (hasAnyChargeComponent) {
+            gross = componentSum;
+          } else if (explicitGross !== null) {
+            gross =
+              depositAmt > 0 && (trip.includesDeposit === true || trip.depositIncludedInTotal === true)
+                ? Math.max(0, explicitGross - depositAmt)
+                : explicitGross;
+          }
 
           const startKmRaw = trip.startingMileage ?? trip.startMileage ?? trip.pickupMileage;
           const endKmRaw = trip.endingMileage ?? trip.endMileage ?? trip.returnMileage;
@@ -8023,6 +8098,12 @@
       function closeModal() {
         if (!bookingModalState.editingId && bookingModalState.draftDirty && document.getElementById('booking-form')) {
           saveBookingDraft();
+        }
+        if (typeof clearAllFlowState === 'object' && clearAllFlowState) {
+          clearAllFlowState.step = 0;
+          clearAllFlowState.verifiedBy = '';
+          clearAllFlowState.verifiedAt = '';
+          clearAllFlowState.token = '';
         }
         const modal = document.getElementById('app-modal');
         if (!modal) return;
@@ -12620,7 +12701,16 @@
           }))
           .filter((item) => item.amount > 0 || (item.label && item.label !== 'Damage / Inspection Charge'));
 
-        const depositHandling = form.depositHandling ? form.depositHandling.value : 'deduct';
+        const checkedDepositHandlingEl =
+          typeof form.querySelector === 'function'
+            ? form.querySelector('input[name="depositHandling"]:checked')
+            : null;
+        const rawDepositHandling =
+          (checkedDepositHandlingEl && checkedDepositHandlingEl.value) ||
+          (form.depositHandling && form.depositHandling.value) ||
+          'deduct';
+        const depositHandling =
+          String(rawDepositHandling).trim().toLowerCase().includes('separate') ? 'separate' : 'deduct';
         const sendToMaintenance = Boolean(form.sendToMaintenance && form.sendToMaintenance.checked);
         const damageRemarks = (form.damageRemarks?.value || '').trim();
         const actualReturnDate = form.actualReturnDate.value || getLiveLocalDateTime().date;
@@ -12651,6 +12741,7 @@
           depositHandling
         );
 
+        const settledAtIso = new Date().toISOString();
         b.endingMileage = endKm;
         b.actualReturnDate = actualReturnDate;
         b.actualReturnTime = actualReturnTime;
@@ -12674,9 +12765,62 @@
         b.baseRentalCharge = calc.baseRental;
         b.finalPayable = calc.finalPayable;
         b.totalRefundToCustomer = calc.totalRefundToCustomer;
+        // Earned rental bill strictly excludes Security Deposit in both 'deduct' and 'separate' modes
         b.finalTotalBill = calc.grossTotal;
         b.totalAmount = calc.grossTotal;
+        b.settledAt = settledAtIso;
         b.status = 'Completed';
+
+        if (!Array.isArray(state.returns)) state.returns = [];
+        const existingReturnIdx = state.returns.findIndex(
+          (r) => r && (r.bookingId === b.id || r.id === b.id || (b.bookingCode && r.bookingCode === b.bookingCode))
+        );
+        const returnRecord = {
+          id: existingReturnIdx !== -1 && state.returns[existingReturnIdx].id ? state.returns[existingReturnIdx].id : generateId('ret'),
+          bookingId: b.id,
+          bookingCode: b.bookingCode,
+          vehicleId: b.vehicleId,
+          customerId: b.customerId,
+          pickupDate: b.pickupDate || '',
+          pickupTime: b.pickupTime || '09:00',
+          returnDate: b.returnDate || '',
+          returnTime: b.returnTime || '18:00',
+          actualReturnDate,
+          actualReturnTime,
+          days: calc.days,
+          driverOption: b.driverOption || 'Without Driver',
+          driverDailyCharge: Number(b.driverDailyCharge) || 0,
+          dailyRate: Number(b.dailyRate) || 0,
+          startingMileage: calc.startKm,
+          endingMileage: endKm,
+          totalDrivenKm: calc.drivenKm,
+          extraKm: calc.extraKm,
+          extraKmCharge: calc.extraKmCharge,
+          extraDays: calc.extraDays,
+          extraDayCharge: calc.extraDayCharge,
+          damageItems: cleanedDamageItems,
+          damageCharge: calc.damageCharge,
+          damageRemarks,
+          baseRentalCharge: calc.baseRental,
+          grossIncome: calc.grossTotal,
+          finalTotalBill: calc.grossTotal,
+          totalAmount: calc.grossTotal,
+          advancePayment: calc.advancePaid,
+          depositAmount: calc.depositAmt,
+          depositHandling,
+          depositApplied: calc.depositApplied,
+          depositRefundable: calc.depositRefundable,
+          depositStatus: b.depositStatus,
+          finalPayable: calc.finalPayable,
+          totalRefundToCustomer: calc.totalRefundToCustomer,
+          settledAt: settledAtIso,
+          status: 'Completed',
+        };
+        if (existingReturnIdx !== -1) {
+          state.returns[existingReturnIdx] = returnRecord;
+        } else {
+          state.returns.unshift(returnRecord);
+        }
 
         if (veh) {
           veh.mileage = endKm;
@@ -12852,6 +12996,9 @@
         }
 
         state.bookings = state.bookings.filter((item) => item.id !== b.id);
+        state.returns = (state.returns || []).filter(
+          (r) => r && r.bookingId !== b.id && r.id !== b.id && (!b.bookingCode || r.bookingCode !== b.bookingCode)
+        );
         DataStore.save();
         renderApp();
         showToast(`Permanently deleted ${refNo} & archived snapshot in Delete History`, 'info');
@@ -13278,21 +13425,352 @@
         );
       }
 
+      let clearAllFlowState = {
+        step: 0,
+        verifiedBy: '',
+        verifiedAt: '',
+        token: '',
+      };
+
+      function cancelClearAllFlow() {
+        clearAllFlowState = { step: 0, verifiedBy: '', verifiedAt: '', token: '' };
+        closeModal();
+      }
+
       function promptClearAllData() {
         if (!isCurrentUserAdmin()) {
-          showToast('Administrator access required', 'error');
+          showToast('Permission denied: Only Administrators can clear system data', 'error');
           return;
         }
-        openConfirmModal(
-          'Clear All Data',
-          'Permanently remove all saved vehicles, customers, bookings, returns, and maintenance records from Firebase Realtime Database and local cache?',
-          'Clear All Data',
-          () => {
-            DataStore.clearAll();
-            renderApp();
-            showToast('All saved records cleared', 'info');
-          }
+        clearAllFlowState = { step: 1, verifiedBy: '', verifiedAt: '', token: '' };
+        const currentUser = getCurrentUser();
+        const adminUsername = currentUser ? currentUser.username : 'admin';
+
+        openModal(
+          'Clear All Data — Step 1 of 3: Admin Password',
+          `
+          <form id="clear-all-step1-form" onsubmit="submitClearAllAdminPassword(event)" autocomplete="off" class="space-y-4">
+            <div class="flex items-center justify-between gap-2 text-[11px] font-semibold">
+              <span class="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md bg-amber-50 text-amber-800 border border-amber-200 dark:bg-amber-950/60 dark:text-amber-300 dark:border-amber-900">
+                <i data-lucide="shield-check" class="w-3.5 h-3.5"></i>
+                <span>Step 1 of 3 · Admin Verification</span>
+              </span>
+              <span class="text-slate-400 dark:text-slate-500">Admin Only</span>
+            </div>
+
+            <div class="p-3.5 rounded-xl border border-rose-200 dark:border-rose-900 bg-rose-50/70 dark:bg-rose-950/40 flex items-start gap-3">
+              <span class="w-9 h-9 rounded-lg bg-rose-100 dark:bg-rose-950 text-rose-600 dark:text-rose-400 flex items-center justify-center shrink-0">
+                <i data-lucide="lock" class="w-5 h-5"></i>
+              </span>
+              <div class="text-xs text-rose-900 dark:text-rose-100 space-y-1">
+                <div class="font-semibold text-sm">Administrator Password Required</div>
+                <p class="text-rose-800 dark:text-rose-200">
+                  "Clear All Data" is locked to Administrators only. Enter an active Admin password to continue to the warning check.
+                </p>
+              </div>
+            </div>
+
+            <div>
+              <label for="clear-all-admin-password" class="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1.5">
+                Admin Password (<span class="font-mono font-semibold">@${escapeHtml(adminUsername)}</span>) *
+              </label>
+              <div class="relative">
+                <input
+                  type="password"
+                  id="clear-all-admin-password"
+                  name="adminPassword"
+                  autocomplete="current-password"
+                  placeholder="Enter Administrator password"
+                  class="w-full px-3 py-2 pr-9 text-sm rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-rose-600/30 focus:border-rose-600"
+                />
+                <button
+                  type="button"
+                  onclick="togglePasswordInputVisibility('clear-all-admin-password', 'clear-all-pwd-eye')"
+                  class="absolute right-2.5 top-1/2 -translate-y-1/2 p-1 text-slate-400 hover:text-slate-700 dark:hover:text-slate-200"
+                  aria-label="Toggle password visibility"
+                >
+                  <i id="clear-all-pwd-eye" data-lucide="eye" class="w-4 h-4"></i>
+                </button>
+              </div>
+              <div id="clear-all-password-error" class="hidden mt-2 text-xs font-medium text-rose-600 dark:text-rose-400"></div>
+            </div>
+
+            <div class="pt-2 border-t border-slate-200 dark:border-slate-800 flex items-center justify-end gap-2.5">
+              <button
+                type="button"
+                onclick="cancelClearAllFlow()"
+                class="px-4 py-2 text-sm font-medium rounded-lg border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-slate-800 whitespace-nowrap"
+              >
+                Cancel
+              </button>
+              <button
+                type="submit"
+                id="clear-all-verify-pwd-btn"
+                class="inline-flex items-center gap-1.5 px-4 py-2 text-sm font-semibold rounded-lg bg-slate-900 dark:bg-slate-100 text-white dark:text-slate-900 hover:bg-slate-800 dark:hover:bg-white transition-colors whitespace-nowrap"
+              >
+                <i data-lucide="key-round" class="w-4 h-4"></i>
+                <span>Verify Password &amp; Continue</span>
+              </button>
+            </div>
+          </form>
+          `,
+          'max-w-lg'
         );
+
+        setTimeout(() => {
+          document.getElementById('clear-all-admin-password')?.focus();
+        }, 50);
+      }
+
+      function submitClearAllAdminPassword(event) {
+        if (event && typeof event.preventDefault === 'function') event.preventDefault();
+        if (!isCurrentUserAdmin()) {
+          cancelClearAllFlow();
+          showToast('Permission denied: Only Administrators can clear system data', 'error');
+          return false;
+        }
+        const pwdInput = document.getElementById('clear-all-admin-password');
+        const errBox = document.getElementById('clear-all-password-error');
+        const entered = String(pwdInput ? pwdInput.value : '');
+
+        if (!entered) {
+          if (errBox) {
+            errBox.textContent = 'Admin password is required. Data cannot be cleared without verification.';
+            errBox.classList.remove('hidden');
+          }
+          pwdInput?.focus();
+          return false;
+        }
+
+        const adminUser = verifyAnyAdminPassword(entered);
+        if (!adminUser) {
+          if (errBox) {
+            errBox.textContent = 'Incorrect Admin password. Access denied — no data was cleared.';
+            errBox.classList.remove('hidden');
+          }
+          if (pwdInput) {
+            pwdInput.focus();
+            pwdInput.select();
+          }
+          return false;
+        }
+
+        if (pwdInput) pwdInput.value = '';
+        clearAllFlowState = {
+          step: 2,
+          verifiedBy: adminUser.username || 'admin',
+          verifiedAt: new Date().toISOString(),
+          token: generateId('clr'),
+        };
+        renderClearAllWarningStep();
+        return true;
+      }
+
+      function renderClearAllWarningStep() {
+        if (!isCurrentUserAdmin() || clearAllFlowState.step !== 2 || !clearAllFlowState.token) {
+          cancelClearAllFlow();
+          showToast('Admin verification required before proceeding', 'error');
+          return;
+        }
+
+        openModal(
+          'Clear All Data — Step 2 of 3: Warning',
+          `
+          <div class="space-y-4">
+            <div class="flex items-center justify-between gap-2 text-[11px] font-semibold">
+              <span class="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md bg-amber-50 text-amber-800 border border-amber-200 dark:bg-amber-950/60 dark:text-amber-300 dark:border-amber-900">
+                <i data-lucide="alert-triangle" class="w-3.5 h-3.5"></i>
+                <span>Step 2 of 3 · Permanent Wipe Warning</span>
+              </span>
+              <span class="inline-flex items-center gap-1 text-emerald-700 dark:text-emerald-400 font-mono">
+                <i data-lucide="check-circle-2" class="w-3.5 h-3.5"></i>
+                <span>Verified @${escapeHtml(clearAllFlowState.verifiedBy)}</span>
+              </span>
+            </div>
+
+            <div class="p-4 rounded-xl border-2 border-amber-300 dark:border-amber-800 bg-amber-50/80 dark:bg-amber-950/40 flex items-start gap-3">
+              <span class="w-10 h-10 rounded-xl bg-amber-500 text-white flex items-center justify-center shrink-0 shadow-sm">
+                <i data-lucide="alert-triangle" class="w-5 h-5"></i>
+              </span>
+              <div class="text-xs text-amber-950 dark:text-amber-100 space-y-2">
+                <div class="font-bold text-sm">Warning: All Fleet &amp; Financial Records Will Be Permanently Wiped</div>
+                <p class="leading-relaxed text-amber-900 dark:text-amber-200">
+                  Continuing will permanently erase all saved Vehicles, Customers, Bookings, Completed Returns, and Maintenance &amp; Service expenses from both local browser storage and Firebase Realtime Database.
+                </p>
+                <p class="font-semibold text-rose-700 dark:text-rose-300">
+                  This operation cannot be undone once finalized. Click "OK" only if you intend to proceed to final confirmation.
+                </p>
+              </div>
+            </div>
+
+            <div class="pt-2 border-t border-slate-200 dark:border-slate-800 flex items-center justify-end gap-2.5">
+              <button
+                type="button"
+                onclick="cancelClearAllFlow()"
+                class="px-4 py-2 text-sm font-medium rounded-lg border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-slate-800 whitespace-nowrap"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                id="clear-all-warning-ok-btn"
+                onclick="proceedClearAllToFinalConfirm()"
+                class="inline-flex items-center gap-1.5 px-5 py-2 text-sm font-semibold rounded-lg bg-amber-600 hover:bg-amber-700 text-white transition-colors whitespace-nowrap"
+              >
+                <span>OK</span>
+                <i data-lucide="arrow-right" class="w-4 h-4"></i>
+              </button>
+            </div>
+          </div>
+          `,
+          'max-w-lg'
+        );
+      }
+
+      function proceedClearAllToFinalConfirm() {
+        if (!isCurrentUserAdmin() || clearAllFlowState.step !== 2 || !clearAllFlowState.token) {
+          cancelClearAllFlow();
+          showToast('Verification sequence invalid — please start again', 'error');
+          return;
+        }
+        clearAllFlowState.step = 3;
+        renderClearAllFinalConfirmStep();
+      }
+
+      function renderClearAllFinalConfirmStep() {
+        if (!isCurrentUserAdmin() || clearAllFlowState.step !== 3 || !clearAllFlowState.token) {
+          cancelClearAllFlow();
+          showToast('Warning acknowledgement required before final confirmation', 'error');
+          return;
+        }
+
+        const counts = {
+          vehicles: (state.vehicles || []).length,
+          customers: (state.customers || []).length,
+          bookings: (state.bookings || []).length,
+          returns: (state.returns || []).length,
+          maintenance: (state.maintenance || []).length,
+        };
+
+        openModal(
+          'Clear All Data — Step 3 of 3: Final Confirmation',
+          `
+          <form id="clear-all-step3-form" onsubmit="submitClearAllFinalConfirm(event)" autocomplete="off" class="space-y-4">
+            <div class="flex items-center justify-between gap-2 text-[11px] font-semibold">
+              <span class="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md bg-rose-50 text-rose-700 border border-rose-200 dark:bg-rose-950/60 dark:text-rose-300 dark:border-rose-900">
+                <i data-lucide="octagon-alert" class="w-3.5 h-3.5"></i>
+                <span>Step 3 of 3 · Final Confirmation</span>
+              </span>
+              <span class="text-emerald-700 dark:text-emerald-400 font-mono">Admin Verified · Warning Acknowledged</span>
+            </div>
+
+            <div class="p-3.5 rounded-xl border border-rose-200 dark:border-rose-900 bg-rose-50/80 dark:bg-rose-950/40 space-y-2.5">
+              <div class="text-sm font-bold text-rose-900 dark:text-rose-100">
+                Final Check Before Permanent Deletion
+              </div>
+              <div class="grid grid-cols-2 sm:grid-cols-5 gap-2 text-center font-mono text-xs">
+                <div class="p-2 rounded-lg bg-white/80 dark:bg-slate-900 border border-rose-200/70 dark:border-rose-900/60">
+                  <div class="font-bold text-slate-900 dark:text-white">${counts.vehicles}</div>
+                  <div class="text-[10px] text-slate-500">Vehicles</div>
+                </div>
+                <div class="p-2 rounded-lg bg-white/80 dark:bg-slate-900 border border-rose-200/70 dark:border-rose-900/60">
+                  <div class="font-bold text-slate-900 dark:text-white">${counts.customers}</div>
+                  <div class="text-[10px] text-slate-500">Customers</div>
+                </div>
+                <div class="p-2 rounded-lg bg-white/80 dark:bg-slate-900 border border-rose-200/70 dark:border-rose-900/60">
+                  <div class="font-bold text-slate-900 dark:text-white">${counts.bookings}</div>
+                  <div class="text-[10px] text-slate-500">Bookings</div>
+                </div>
+                <div class="p-2 rounded-lg bg-white/80 dark:bg-slate-900 border border-rose-200/70 dark:border-rose-900/60">
+                  <div class="font-bold text-slate-900 dark:text-white">${counts.returns}</div>
+                  <div class="text-[10px] text-slate-500">Returns</div>
+                </div>
+                <div class="p-2 rounded-lg bg-white/80 dark:bg-slate-900 border border-rose-200/70 dark:border-rose-900/60 col-span-2 sm:col-span-1">
+                  <div class="font-bold text-slate-900 dark:text-white">${counts.maintenance}</div>
+                  <div class="text-[10px] text-slate-500">Service</div>
+                </div>
+              </div>
+            </div>
+
+            <div>
+              <label for="clear-all-confirm-input" class="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1.5">
+                Type <span class="font-mono font-bold text-rose-600 dark:text-rose-400">CONFIRM</span> to permanently clear all data *
+              </label>
+              <input
+                type="text"
+                id="clear-all-confirm-input"
+                name="confirmText"
+                oninput="handleClearAllConfirmInput(this.value)"
+                placeholder="Type CONFIRM"
+                class="w-full px-3 py-2 text-sm font-mono uppercase rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-rose-600/30 focus:border-rose-600"
+              />
+              <div id="clear-all-confirm-error" class="hidden mt-2 text-xs font-medium text-rose-600 dark:text-rose-400"></div>
+            </div>
+
+            <div class="pt-2 border-t border-slate-200 dark:border-slate-800 flex items-center justify-end gap-2.5">
+              <button
+                type="button"
+                onclick="cancelClearAllFlow()"
+                class="px-4 py-2 text-sm font-medium rounded-lg border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-slate-800 whitespace-nowrap"
+              >
+                Cancel
+              </button>
+              <button
+                type="submit"
+                id="clear-all-final-confirm-btn"
+                disabled
+                class="inline-flex items-center gap-1.5 px-4 py-2 text-sm font-semibold rounded-lg bg-rose-600 hover:bg-rose-700 disabled:bg-slate-300 dark:disabled:bg-slate-700 disabled:text-slate-500 disabled:cursor-not-allowed text-white transition-colors whitespace-nowrap"
+              >
+                <i data-lucide="trash-2" class="w-4 h-4"></i>
+                <span>Confirm Clear All Data</span>
+              </button>
+            </div>
+          </form>
+          `,
+          'max-w-lg'
+        );
+
+        setTimeout(() => {
+          document.getElementById('clear-all-confirm-input')?.focus();
+        }, 50);
+      }
+
+      function handleClearAllConfirmInput(value) {
+        const btn = document.getElementById('clear-all-final-confirm-btn');
+        const errBox = document.getElementById('clear-all-confirm-error');
+        const matches = String(value || '').trim().toUpperCase() === 'CONFIRM';
+        if (btn) btn.disabled = !matches;
+        if (errBox && matches) {
+          errBox.classList.add('hidden');
+          errBox.textContent = '';
+        }
+      }
+
+      function submitClearAllFinalConfirm(event) {
+        if (event && typeof event.preventDefault === 'function') event.preventDefault();
+        if (!isCurrentUserAdmin() || clearAllFlowState.step !== 3 || !clearAllFlowState.token) {
+          cancelClearAllFlow();
+          showToast('Permission denied or invalid verification state', 'error');
+          return false;
+        }
+        const input = document.getElementById('clear-all-confirm-input');
+        const errBox = document.getElementById('clear-all-confirm-error');
+        const entered = String(input ? input.value : '').trim().toUpperCase();
+        if (entered !== 'CONFIRM') {
+          if (errBox) {
+            errBox.textContent = 'Please type CONFIRM exactly to finalize clearing all data.';
+            errBox.classList.remove('hidden');
+          }
+          input?.focus();
+          return false;
+        }
+
+        clearAllFlowState = { step: 0, verifiedBy: '', verifiedAt: '', token: '' };
+        DataStore.clearAll();
+        closeModal();
+        renderApp();
+        showToast('All saved records permanently cleared from app and Firebase', 'info');
+        return true;
       }
 
       // =========================================================================
